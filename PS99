@@ -1,0 +1,565 @@
+local TRACKSTATS_URL = "https://trackstats.nhok5186.workers.dev/api/ingest"
+-- ================================================
+
+-- Managed by One-Click Rejoin: Pet Simulator 99 live telemetry collector (No Leaderboard)
+local TRACKER_VER = 10
+if getgenv and getgenv().__ONECLICK_PS99_TRACKER_VER == TRACKER_VER then
+    warn("[TrackStats] Da co ban v" .. TRACKER_VER .. " dang chay roi!")
+    return
+end
+if getgenv then
+    getgenv().__ONECLICK_PS99_TRACKER = true
+    getgenv().__ONECLICK_PS99_TRACKER_VER = TRACKER_VER
+end
+
+local function wallClock()
+    local ok, dt = pcall(DateTime.now)
+    if ok and dt then return dt.UnixTimestampMillis / 1000 end
+    return (tick and tick()) or os.time()
+end
+
+local function pushToTrackStats(payloadObj, httpService)
+    if TRACKSTATS_URL == "" or TRACKSTATS_KEY == "" then return end
+    local reqFn = (syn and syn.request)
+        or (http and http.request)
+        or http_request
+        or request
+    if not reqFn then
+        warn("[TrackStats] Executor khong ho tro ham request/http_request!")
+        return
+    end
+
+    local okEnc, jsonBody = pcall(httpService.JSONEncode, httpService, payloadObj)
+    if not okEnc or not jsonBody then
+        warn("[TrackStats] Loi JSONEncode:", tostring(jsonBody))
+        return
+    end
+
+    print("[TrackStats] Dang gui... Size:", #jsonBody, "bytes")
+    local okReq, res = pcall(reqFn, {
+        Url = TRACKSTATS_URL,
+        Method = "POST",
+        Headers = {
+            ["Content-Type"] = "application/json",
+            ["x-trackstats-key"] = TRACKSTATS_KEY,
+        },
+        Body = jsonBody,
+    })
+
+    if okReq and res then
+        print("[TrackStats] STATUS:", res.StatusCode, "BODY:", res.Body)
+    else
+        warn("[TrackStats] Loi HTTP:", tostring(res))
+    end
+end
+
+task.spawn(function()
+    print("[TrackStats] 1. Khoi dong v" .. TRACKER_VER .. "...")
+    if not game:IsLoaded() then
+        game.Loaded:Wait()
+    end
+
+    local PS99_UNIVERSE_ID = 3317771874
+    if tonumber(game.GameId) ~= PS99_UNIVERSE_ID then
+        warn("[TrackStats] Sai GameId:", game.GameId)
+        return
+    end
+
+    local Players = game:GetService("Players")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local HttpService = game:GetService("HttpService")
+
+    local lp = Players.LocalPlayer
+    while not lp do
+        Players.PlayerAdded:Wait()
+        lp = Players.LocalPlayer
+    end
+
+    local library = ReplicatedStorage:WaitForChild("Library", 25)
+    local client = library and library:FindFirstChild("Client")
+    if not (client and client:FindFirstChild("Save") and client:FindFirstChild("CurrencyCmds")) then
+        warn("[TrackStats] Khong tim thay Save/CurrencyCmds!")
+        return
+    end
+
+    local Save = nil
+    local CurrencyCmds = nil
+    local Directory = nil
+    local PetItem = nil
+    local Types = nil
+    local RAPCmds = nil
+    local PetCmds = nil
+    local ZoneCmds = nil
+    local InstanceZoneCmds = nil
+    local RebirthCmds = nil
+
+    pcall(function() Save = require(client:FindFirstChild("Save")) end)
+    pcall(function() CurrencyCmds = require(client:FindFirstChild("CurrencyCmds")) end)
+    pcall(function() Directory = require(library:FindFirstChild("Directory")) end)
+    pcall(function()
+        local itemsDir = library:FindFirstChild("Items")
+        if itemsDir and itemsDir:FindFirstChild("PetItem") then
+            PetItem = require(itemsDir:FindFirstChild("PetItem"))
+        end
+        if itemsDir and itemsDir:FindFirstChild("Types") then
+            Types = require(itemsDir:FindFirstChild("Types"))
+        end
+    end)
+    pcall(function() RAPCmds = require(client:FindFirstChild("RAPCmds")) end)
+    pcall(function() PetCmds = require(client:FindFirstChild("PetCmds")) end)
+    pcall(function() ZoneCmds = require(client:FindFirstChild("ZoneCmds")) end)
+    pcall(function() InstanceZoneCmds = require(client:FindFirstChild("InstanceZoneCmds")) end)
+    pcall(function() RebirthCmds = require(client:FindFirstChild("RebirthCmds")) end)
+
+    if not (Save and Save.Get) then
+        warn("[TrackStats] Save.Get khong ton tai!")
+        return
+    end
+
+    local waited = 0
+    repeat
+        if getgenv and getgenv().__ONECLICK_PS99_TRACKER_VER ~= TRACKER_VER then return end
+        local okReady, readySave = pcall(Save.Get)
+        if okReady and type(readySave) == "table" and readySave.Inventory then
+            break
+        end
+        task.wait(0.5)
+        waited += 0.5
+    until waited >= 30
+
+    local uid = tostring(lp.UserId)
+    local rootDir = "oc_bridge"
+    local acctDir = rootDir .. "/" .. uid
+    local telPath = acctDir .. "/telemetry.json"
+    if writefile and makefolder then
+        if not (isfolder and isfolder(rootDir)) then pcall(makefolder, rootDir) end
+        if not (isfolder and isfolder(acctDir)) then pcall(makefolder, acctDir) end
+    end
+
+    local metaCache = {}
+    local gemHist = {}
+    local eggHist = {}
+
+    local INV_SCAN_INTERVAL = 55
+    local lastInvScan = -999
+    local cachedPetsList = {}
+    local cachedInventory = { items = {}, potions = {}, enchants = {}, ultimates = {}, boards = {} }
+    local cachedHugeCnt, cachedTtnCnt, cachedGargCnt = 0, 0, 0
+    local cachedHugeRap, cachedTtnRap = 0, 0
+    local cachedHugeBd = { nor = 0, gold = 0, rb = 0, shiny = 0, gold_shiny = 0, shiny_rb = 0 }
+    local cachedTtnBd = { nor = 0, gold = 0, rb = 0, shiny = 0, gold_shiny = 0, shiny_rb = 0 }
+
+    local DIR_MAP = {
+        Pet = { "Pets" },
+        Misc = { "MiscItems", "Misc" },
+        Lootbox = { "Lootboxes", "Lootbox" },
+        Egg = { "Eggs" },
+        Box = { "Boxes", "Box" },
+        Charm = { "Charms", "Charm" },
+        Fruit = { "Fruits", "Fruit" },
+        Seed = { "Seeds", "Seed" },
+        Consumable = { "Consumables", "Consumable" },
+        Boost = { "Boosts", "Boost" },
+        Booth = { "Booths", "Booth" },
+        Potion = { "Potions", "Potion" },
+        Enchant = { "Enchants", "Enchant" },
+        Ultimate = { "Ultimates", "Ultimate" },
+        Hoverboard = { "Hoverboards", "Hoverboard" },
+    }
+
+    local ROMAN = { [1]="I", [2]="II", [3]="III", [4]="IV", [5]="V", [6]="VI", [7]="VII", [8]="VIII", [9]="IX", [10]="X", [11]="XI", [12]="XII" }
+
+    local function extractAssetId(raw)
+        if not raw then return "" end
+        return tostring(raw):match("%d+") or ""
+    end
+
+    local function findDirEntry(clsName, idStr)
+        if type(Directory) ~= "table" then return nil end
+        local keys = DIR_MAP[clsName]
+        if keys then
+            for _, dk in ipairs(keys) do
+                local tbl = Directory[dk]
+                if type(tbl) == "table" and tbl[idStr] then
+                    return tbl[idStr]
+                end
+            end
+        end
+        return nil
+    end
+
+    local function getDiamonds(saveData)
+        if CurrencyCmds and CurrencyCmds.Get then
+            local ok, v = pcall(CurrencyCmds.Get, "Diamonds")
+            if ok and type(v) == "number" then return v end
+        end
+        local ls = lp:FindFirstChild("leaderstats")
+        if ls then
+            local dVal = ls:FindFirstChild("💎 Diamonds") or ls:FindFirstChild("Diamonds")
+            if dVal and type(dVal.Value) == "number" then return dVal.Value end
+        end
+        if saveData and saveData.Inventory and saveData.Inventory.Currency then
+            for _, item in pairs(saveData.Inventory.Currency) do
+                if type(item) == "table" and item.id == "Diamonds" then
+                    return tonumber(item._am or item.am) or 0
+                end
+            end
+        end
+        return 0
+    end
+
+    local function resolveItemMeta(clsName, itemData, dirEntry)
+        local idStr = tostring(itemData.id or "")
+        local pt = tonumber(itemData.pt) or 0
+        local sh = (itemData.sh == true)
+        local tn = tonumber(itemData.tn or itemData._tier or itemData.tier) or 0
+        local cacheKey = string.format("%s|%s|%d|%s|%d", clsName, idStr, pt, tostring(sh), tn)
+        local cached = metaCache[cacheKey]
+        if cached and (os.time() - cached.ts) < (cached.rap > 0 and 300 or 40) then
+            return cached
+        end
+
+        local displayName = idStr
+        if tn > 0 and ROMAN[tn] and clsName ~= "Pet" then
+            displayName = idStr .. " " .. ROMAN[tn]
+        end
+        local assetId = ""
+        local rapVal = 0
+
+        if Types and Types.From then
+            pcall(function()
+                local obj = Types.From(clsName, itemData)
+                if not obj then return end
+                if type(obj.GetName) == "function" then
+                    local nm = obj:GetName()
+                    if type(nm) == "string" and nm ~= "" then
+                        displayName = nm
+                    end
+                end
+                if type(obj.GetIcon) == "function" then
+                    assetId = extractAssetId(obj:GetIcon())
+                end
+                if RAPCmds and RAPCmds.Get then
+                    rapVal = tonumber((RAPCmds.Get(obj))) or 0
+                end
+                if rapVal == 0 and type(obj.GetRAP) == "function" then
+                    rapVal = tonumber((obj:GetRAP())) or 0
+                end
+            end)
+        end
+
+        if clsName == "Pet" and (rapVal == 0 or assetId == "") and PetItem then
+            pcall(function()
+                local obj = PetItem(idStr)
+                if not obj then return end
+                if pt == 1 and obj.SetGolden then obj:SetGolden(true)
+                elseif pt == 2 and obj.SetRainbow then obj:SetRainbow(true) end
+                if sh and obj.SetShiny then obj:SetShiny(true) end
+                if assetId == "" and type(obj.GetIcon) == "function" then
+                    assetId = extractAssetId(obj:GetIcon())
+                end
+                if rapVal == 0 and RAPCmds and RAPCmds.Get then
+                    rapVal = tonumber((RAPCmds.Get(obj))) or 0
+                end
+            end)
+        end
+
+        if assetId == "" and type(dirEntry) == "table" then
+            local rawIcon = (pt == 1 and dirEntry.goldenThumbnail)
+                or dirEntry.thumbnail
+                or dirEntry.Icon
+                or dirEntry.icon
+                or dirEntry.Image
+                or dirEntry.Thumbnail
+            assetId = extractAssetId(rawIcon)
+        end
+
+        local meta = { name = displayName, asset_id = assetId, rap = rapVal, ts = os.time() }
+        metaCache[cacheKey] = meta
+        return meta
+    end
+
+    local function variantBucket(pt, sh)
+        local isSh = (sh == true)
+        if pt == 1 then
+            return isSh and "gold_shiny" or "gold"
+        elseif pt == 2 then
+            return isSh and "shiny_rb" or "rb"
+        end
+        return isSh and "shiny" or "nor"
+    end
+
+    local function scanFlatClasses(inv, classNames, limitCount)
+        local grouped = {}
+        for _, clsName in ipairs(classNames) do
+            local bucket = inv[clsName]
+            if type(bucket) == "table" then
+                for _, itemData in pairs(bucket) do
+                    if type(itemData) == "table" and itemData.id then
+                        local idStr = tostring(itemData.id)
+                        if not (clsName == "Currency" and idStr == "Diamonds") then
+                            local tn = tonumber(itemData.tn or itemData._tier or itemData.tier) or 0
+                            local am = tonumber(itemData._am or itemData.am) or 1
+                            local gKey = string.format("%s|%s|%d", clsName, idStr, tn)
+                            if not grouped[gKey] then
+                                local dirEntry = findDirEntry(clsName, idStr)
+                                local meta = resolveItemMeta(clsName, itemData, dirEntry)
+                                grouped[gKey] = {
+                                    id = idStr,
+                                    cls = clsName,
+                                    name = meta.name,
+                                    tn = tn,
+                                    count = am,
+                                    rap = meta.rap,
+                                    total_rap = meta.rap * am,
+                                    asset_id = meta.asset_id,
+                                }
+                            else
+                                grouped[gKey].count += am
+                                grouped[gKey].total_rap = grouped[gKey].rap * grouped[gKey].count
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        local list = {}
+        for _, g in pairs(grouped) do
+            table.insert(list, g)
+        end
+        table.sort(list, function(a, b)
+            if (a.total_rap or 0) ~= (b.total_rap or 0) then
+                return (a.total_rap or 0) > (b.total_rap or 0)
+            end
+            if (a.count or 0) ~= (b.count or 0) then
+                return (a.count or 0) > (b.count or 0)
+            end
+            return (a.name or "") < (b.name or "")
+        end)
+        while #list > limitCount do
+            table.remove(list)
+        end
+        return list
+    end
+
+    print("[TrackStats] 2. Da san sang! Bat dau thu thap & gui...")
+
+    while true do
+        if getgenv and getgenv().__ONECLICK_PS99_TRACKER_VER ~= TRACKER_VER then
+            break
+        end
+        local okLoop, errLoop = pcall(function()
+            local saveData = Save.Get()
+            if type(saveData) ~= "table" then return end
+
+            local gems = getDiamonds(saveData)
+            local nowClock = wallClock()
+
+            table.insert(gemHist, { t = nowClock, v = gems })
+            while #gemHist > 1 and (nowClock - gemHist[1].t) > 185 do
+                table.remove(gemHist, 1)
+            end
+            local gemPerMin = 0
+            if #gemHist >= 2 and (nowClock - gemHist[1].t) >= 10 then
+                gemPerMin = math.floor((gems - gemHist[1].v) / (nowClock - gemHist[1].t) * 60)
+            end
+
+            local totalEggs = tonumber(saveData.EggsHatched or saveData.TotalEggsHatched) or 0
+            table.insert(eggHist, { t = nowClock, v = totalEggs })
+            while #eggHist > 1 and (nowClock - eggHist[1].t) > 185 do
+                table.remove(eggHist, 1)
+            end
+            local eggPerMin = 0
+            if totalEggs > 0 and #eggHist >= 2 and (nowClock - eggHist[1].t) >= 10 then
+                eggPerMin = math.max(0, math.floor((totalEggs - eggHist[1].v) / (nowClock - eggHist[1].t) * 60))
+            end
+
+            local rank = tonumber(saveData.Rank) or 0
+            local rebirth = tonumber(saveData.Rebirths) or 0
+            if rebirth == 0 and RebirthCmds and RebirthCmds.Get then
+                pcall(function() rebirth = tonumber((RebirthCmds.Get())) or 0 end)
+            end
+
+            local zoneNum, zoneName = 0, ""
+            if ZoneCmds and ZoneCmds.GetMaxOwnedZone then
+                pcall(function()
+                    local zName, zData = ZoneCmds.GetMaxOwnedZone()
+                    if type(zData) == "table" and zData.ZoneNumber then
+                        zoneNum = tonumber(zData.ZoneNumber) or 0
+                        zoneName = tostring(zName or zData.ZoneName or "")
+                    elseif type(zName) == "number" then
+                        zoneNum = zName
+                    elseif type(zName) == "string" then
+                        zoneName = zName
+                    end
+                end)
+            end
+            if zoneNum == 0 and InstanceZoneCmds and InstanceZoneCmds.GetMaximumOwnedZoneNumber then
+                pcall(function() zoneNum = tonumber((InstanceZoneCmds.GetMaximumOwnedZoneNumber())) or 0 end)
+            end
+
+            local equipped = 0
+            local maxEquipped = tonumber(saveData.MaxPetsEquipped) or 0
+            if PetCmds then
+                if PetCmds.GetEquipped then
+                    pcall(function()
+                        local eq = PetCmds.GetEquipped()
+                        if type(eq) == "table" then
+                            for _ in pairs(eq) do equipped += 1 end
+                        end
+                    end)
+                end
+                if PetCmds.GetMaxEquipped then
+                    pcall(function()
+                        local mx = PetCmds.GetMaxEquipped()
+                        if tonumber(mx) then maxEquipped = tonumber(mx) end
+                    end)
+                end
+            end
+
+            if (nowClock - lastInvScan) >= INV_SCAN_INTERVAL then
+                lastInvScan = nowClock
+                local inv = saveData.Inventory or {}
+
+                local groupedSpecial = {}
+                local groupedRegular = {}
+                local hugeCnt, ttnCnt, gargCnt = 0, 0, 0
+                local hugeRap, ttnRap = 0, 0
+                local hugeBd = { nor = 0, gold = 0, rb = 0, shiny = 0, gold_shiny = 0, shiny_rb = 0 }
+                local ttnBd = { nor = 0, gold = 0, rb = 0, shiny = 0, gold_shiny = 0, shiny_rb = 0 }
+
+                if type(inv.Pet) == "table" then
+                    for _, pd in pairs(inv.Pet) do
+                        if type(pd) == "table" and pd.id then
+                            local idStr = tostring(pd.id)
+                            local dir = Directory and Directory.Pets and Directory.Pets[idStr]
+                            local isGarg = (dir and dir.gargantuan) or idStr:sub(1, 11) == "Gargantuan "
+                            local isTtn = (not isGarg) and ((dir and dir.titanic) or idStr:sub(1, 8) == "Titanic ")
+                            local isHuge = (not isGarg and not isTtn) and ((dir and dir.huge) or idStr:sub(1, 5) == "Huge ")
+
+                            local category = isGarg and "Gargantuan" or (isTtn and "Titanic" or (isHuge and "Huge" or "Regular"))
+                            local pt = tonumber(pd.pt) or 0
+                            local sh = (pd.sh == true)
+                            local am = tonumber(pd._am or pd.am) or 1
+                            local gKey = string.format("%s|%d|%s", idStr, pt, tostring(sh))
+                            local bucketMap = (category == "Regular") and groupedRegular or groupedSpecial
+
+                            if not bucketMap[gKey] then
+                                local meta = resolveItemMeta("Pet", pd, dir)
+                                bucketMap[gKey] = {
+                                    id = idStr,
+                                    name = idStr,
+                                    category = category,
+                                    pt = pt,
+                                    sh = sh,
+                                    count = am,
+                                    rap = meta.rap,
+                                    total_rap = meta.rap * am,
+                                    asset_id = meta.asset_id,
+                                }
+                            else
+                                bucketMap[gKey].count += am
+                                bucketMap[gKey].total_rap = bucketMap[gKey].rap * bucketMap[gKey].count
+                            end
+
+                            local vb = variantBucket(pt, sh)
+                            local entryRap = bucketMap[gKey].rap * am
+                            if isGarg then
+                                gargCnt += am
+                                ttnRap += entryRap
+                            elseif isTtn then
+                                ttnCnt += am
+                                ttnRap += entryRap
+                                ttnBd[vb] += am
+                            elseif isHuge then
+                                hugeCnt += am
+                                hugeRap += entryRap
+                                hugeBd[vb] += am
+                            end
+                        end
+                    end
+                end
+
+                local specials = {}
+                for _, g in pairs(groupedSpecial) do table.insert(specials, g) end
+                table.sort(specials, function(a, b)
+                    if (a.total_rap or 0) ~= (b.total_rap or 0) then return (a.total_rap or 0) > (b.total_rap or 0) end
+                    return (a.count or 0) > (b.count or 0)
+                end)
+
+                local regulars = {}
+                for _, g in pairs(groupedRegular) do table.insert(regulars, g) end
+                table.sort(regulars, function(a, b)
+                    if (a.total_rap or 0) ~= (b.total_rap or 0) then return (a.total_rap or 0) > (b.total_rap or 0) end
+                    return (a.count or 0) > (b.count or 0)
+                end)
+                while #regulars > 100 do table.remove(regulars) end
+
+                local petsList = {}
+                for _, g in ipairs(specials) do table.insert(petsList, g) end
+                for _, g in ipairs(regulars) do table.insert(petsList, g) end
+
+                cachedPetsList = petsList
+                cachedHugeCnt, cachedTtnCnt, cachedGargCnt = hugeCnt, ttnCnt, gargCnt
+                cachedHugeRap, cachedTtnRap = hugeRap, ttnRap
+                cachedHugeBd, cachedTtnBd = hugeBd, ttnBd
+
+                cachedInventory = {
+                    items = scanFlatClasses(inv, { "Misc", "Lootbox", "Egg", "Box", "Charm", "Fruit", "Seed", "Consumable", "Boost", "Booth" }, 100),
+                    potions = scanFlatClasses(inv, { "Potion" }, 60),
+                    enchants = scanFlatClasses(inv, { "Enchant" }, 60),
+                    ultimates = scanFlatClasses(inv, { "Ultimate" }, 30),
+                    boards = scanFlatClasses(inv, { "Hoverboard" }, 30),
+                }
+            end
+
+            local rapLeader = 0
+            local ls = lp:FindFirstChild("leaderstats")
+            if ls then
+                local rapValObj = ls:FindFirstChild("RAP")
+                if rapValObj and tonumber(rapValObj.Value) then
+                    rapLeader = tonumber(rapValObj.Value) or 0
+                end
+            end
+            local totalRap = (rapLeader > 0) and rapLeader or (cachedHugeRap + cachedTtnRap + gems)
+
+            local payload = {
+                user_id = uid,
+                game_key = "ps99",
+                game_id = game.GameId,
+                place_id = game.PlaceId,
+                username = lp.Name,
+                rank = rank,
+                zone_num = zoneNum,
+                zone_name = zoneName,
+                rebirth = rebirth,
+                gems = gems,
+                gem_per_min = gemPerMin,
+                egg_per_min = eggPerMin,
+                rap = totalRap,
+                huge = cachedHugeCnt,
+                titanic = cachedTtnCnt,
+                gargantuan = cachedGargCnt,
+                huge_rap = cachedHugeRap,
+                titanic_rap = cachedTtnRap,
+                huge_breakdown = cachedHugeBd,
+                titanic_breakdown = cachedTtnBd,
+                equipped = equipped,
+                max_equipped = maxEquipped,
+                pets = cachedPetsList,
+                inventory = cachedInventory,
+                ts = os.time(),
+            }
+
+            if writefile then
+                pcall(writefile, telPath, HttpService:JSONEncode(payload))
+            end
+            pushToTrackStats(payload, HttpService)
+        end)
+
+        if not okLoop then
+            warn("[TrackStats] Loop error:", tostring(errLoop))
+        end
+        task.wait(60.0)
+    end
+end)
