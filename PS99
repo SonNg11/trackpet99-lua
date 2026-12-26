@@ -1,4 +1,4 @@
-local TRACKSTATS_URL = "https://trackstats.nhok5186.workers.dev/api/ingest"
+local TRACKSTATS_URL = "https://trackstats.nhok5186.workers.dev/api/ingest?key=SonNg_20112007"
 -- ================================================
 
 -- Managed by One-Click Rejoin: Pet Simulator 99 live telemetry collector (No Leaderboard)
